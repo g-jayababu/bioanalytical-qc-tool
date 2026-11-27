@@ -1,737 +1,910 @@
+"""
+Methodvalidation  -  fill the method-validation workbook (.xlsm) from Sciex Analyst exports.
+
+HOW IT WORKS
+  1. You give it the export files (all experiments at once, any order).
+  2. Each file is recognised from its name (SEL-SPE, ME, REC, PA-01..04, RIR, ASCOT, BSS,
+     CONMED, WBS, STABILITIES, STSS-STWS, LTSS). You can override a wrong guess.
+  3. The workbook template is filled and returned as .xlsm (macros, protection and
+     formatting kept). Formulas recalculate when the file is opened in Excel.
+
+RUN
+  Web app :  streamlit run Methodvalidation.py
+  Terminal:  python Methodvalidation.py            (it asks for the folder / files)
+             python Methodvalidation.py -t Methodvalidation_template.xlsm -o result.xlsm  exports/*.XLS
+
+DEPLOY (Streamlit Community Cloud): put Methodvalidation.py, requirements.txt and
+Methodvalidation_template.xlsm in one repo folder.   requirements: streamlit, openpyxl
+
+The template can be your corrected master workbook. If it is the old bloated file
+(sheets with a million empty rows) it is trimmed automatically first.
+"""
+import argparse
+import codecs
+import csv
+import datetime as dt
 import io
 import re
-import math
+import sys
 import zipfile
-from copy import copy
-from datetime import datetime
-from statistics import mean, stdev
-import openpyxl
-from openpyxl.utils import range_boundaries
-import streamlit as st
+from pathlib import Path
+
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter as CL
+
+APP_DIR = Path(__file__).resolve().parent
+TEMPLATE_DEFAULT = APP_DIR / "Methodvalidation_template.xlsm"
+XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12"
+
+EXPERIMENTS = {
+    "SEL": "Selectivity & Specificity",
+    "ME": "Matrix effect",
+    "REC": "Recovery",
+    "PA01": "Precision & accuracy 01 (CC-01)",
+    "PA02": "Precision & accuracy 02 (CC-02)",
+    "PA03": "Precision & accuracy 03 + Sensitivity",
+    "PA04": "Precision & accuracy 04 + Dilution integrity",
+    "RIR": "Reinjection reproducibility",
+    "ASCOT": "Carryover (autosampler carryover test)",
+    "BSS": "Batch size stability",
+    "CONMED": "Concomitant medication",
+    "WBS": "Whole blood stability",
+    "STAB": "Stabilities (bench top, freeze-thaw, long term, extract, in-injector)",
+    "STSS_STWS": "Stock / working solution stability (short term)",
+    "LTSS": "Long term stock solution stability",
+    "IGNORE": "(ignore this file)",
+}
 
 
-# ==============================================================================
-# 1. FAST WORKBOOK PRE-CLEANER (STRIPS 1M+ EMPTY ROWS IN BLOATED .XLSM FILES)
-# ==============================================================================
-def clean_bloated_workbook(file_bytes: bytes) -> io.BytesIO:
-    """Removes empty trailing <row> tags from bloated XML sheets so openpyxl loads in ~1s."""
-    in_buf = io.BytesIO(file_bytes)
-    out_buf = io.BytesIO()
-    empty_row_re = re.compile(rb'<row\b[^>]*?(?:/>|>\s*</row>)')
-
-    with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
-            data = zin.read(item.filename)
-            # Only trim huge worksheet XMLs (> 2 MB uncompressed)
-            if item.filename.startswith("xl/worksheets/sheet") and len(data) > 2_000_000:
-                data = empty_row_re.sub(b"", data)
-            zout.writestr(item, data)
-
-    out_buf.seek(0)
-    return out_buf
-
-
-# ==============================================================================
-# 2. DUAL-FORMAT AB SCIEX ANALYST PARSER (SHORT + LONG HEADERS)
-# ==============================================================================
-def parse_float(val: str) -> float:
-    val = (val or "").strip()
-    if not val or val.upper() in ("N/A", "#DIV/0!", "NA"):
-        return 0.0
+# =====================================================================================
+# 1. Export parsing
+# =====================================================================================
+def num(x):
     try:
-        return float(val)
-    except ValueError:
-        return 0.0
+        return float(str(x).strip())
+    except (ValueError, TypeError):
+        return None
 
 
-def extract_mv_no(sample_upper: str) -> str:
-    m = re.search(r"M-\d{2}-\d{3}", sample_upper)
-    return m.group(0) if m else ""
-
-
-def extract_matrix_id(raw_name: str) -> str:
-    m = re.search(r"(NRPL-BA-BMX-[A-Za-z0-9() ]+)", raw_name, re.IGNORECASE)
-    if m:
-        return m.group(1).split("_")[0].strip()
-    return raw_name.strip()
-
-
-def extract_trailing_num(sample_upper: str, fallback: int) -> int:
-    last = sample_upper.split("-")[-1]
-    return int(last) if last.isdigit() else fallback
-
-
-def parse_analyst_export(file_bytes: bytes) -> dict:
-    text = file_bytes.decode("utf-8", errors="replace")
+def parse_export(text):
+    """Return (info, rows). Columns are read by position so both Analyst header styles work."""
     lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith("Sample Name")), None)
+    if start is None:
+        raise ValueError("not an Analyst export (no 'Sample Name' table found)")
+    info = {"intercept": None, "slope": None, "r": None, "analyte": None, "is": None}
+    for i, l in enumerate(lines[:start]):
+        p = l.split("\t")
+        if l.startswith("Peak Name:"):
+            name = l.split(":", 1)[1].strip()
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if nxt.startswith("Use as Internal Standard"):
+                info["is"] = name
+            elif info["analyte"] is None:
+                info["analyte"] = name
+        elif l.startswith("Intercept"):
+            info["intercept"] = num(p[1])
+        elif l.startswith("Slope"):
+            info["slope"] = num(p[1])
+        elif l.startswith("Correlation coefficient"):
+            info["r"] = num(p[1])
+    rows = []
+    for r in csv.reader(lines[start + 1:], delimiter="\t"):
+        if not r or not r[0].strip():
+            continue
+        r = r + [""] * (20 - len(r))
+        try:
+            d = dt.datetime.strptime(r[2].strip(), "%d-%b-%Y %H:%M:%S")
+        except ValueError:
+            d = None
+        rows.append(dict(name=r[0].strip(), type=r[1].strip(), date=d, area=num(r[7]),
+                         conc=num(r[8]), sn=num(r[10]), isarea=num(r[13]),
+                         calc=num(r[17]), acc=num(r[18])))
+    return info, rows
 
-    data = {
-        "analyte": "",
-        "unit": "ng/mL",
-        "has_std_i": False,
-        "intercept": 0.0,
-        "slope": 0.0,
-        "r_val": 0.0,
-        "acq_date": None,
-        "cc_id": "",
-        "mv_no": "",
-        "rows": [],
+
+def detect(fname):
+    s = Path(fname).stem.upper()
+    if "1X" in s:
+        return "IGNORE"          # 1/x-weighting duplicates; the workbook uses 1/x^2
+    for key, rx in (("ASCOT", r"ASCOT"), ("PA01", r"PA-?01"), ("PA02", r"PA-?02"),
+                    ("PA03", r"PA-?03"), ("PA04", r"PA-?04"), ("STSS_STWS", r"STSS|STWS"),
+                    ("LTSS", r"LTSS"), ("STAB", r"STABILIT"), ("BSS", r"BSS"),
+                    ("CONMED", r"CONMED"), ("WBS", r"WBS"), ("RIR", r"RIR"),
+                    ("REC", r"REC"), ("SEL", r"SEL"), ("ME", r"(^|[-_ ])ME($|[-_ ])")):
+        if re.search(rx, s):
+            return key
+    return "UNKNOWN"
+
+
+def std(rows):
+    return [r for r in rows if r["type"] == "Standard" and re.search(r"-STD-[A-H]$", r["name"])]
+
+
+def level(rows, pat):
+    return [r for r in rows if re.search(pat, r["name"])]
+
+
+def failed_sample(r, is_lloq=False):
+    """True when a calibration standard / QC is outside its acceptance limit (+/-15%, +/-20% at LLOQ)."""
+    if r["acc"] is None:
+        return True
+    return abs(r["acc"] - 100) > (20 if is_lloq else 15)
+
+
+def is_area_cell(r, is_lloq=False):
+    """IS area as number; failed samples are written as text with * so AVERAGE() skips them
+    (convention of the workbook: '*Failed samples were excluded')."""
+    v = int(r["isarea"])
+    return f"{v}*" if failed_sample(r, is_lloq) else v
+
+
+def squash(s):
+    return re.sub(r"\s+", "", s)
+
+
+# =====================================================================================
+# 2. Workbook helpers
+# =====================================================================================
+class Ctx:
+    def __init__(self, wb, opts):
+        self.wb, self.opts, self.log, self.warn, self.used = wb, opts, [], [], []
+
+    def setv(self, ws, addr, val, why):
+        c = ws[addr]
+        if type(c).__name__ == "MergedCell":
+            self.warn.append(f"skipped merged cell {ws.title}!{addr}")
+            return
+        if c.value == val:
+            return
+        self.log.append((ws.title, addr, c.value, val, why))
+        c.value = val
+
+    def clear(self, ws, rng):
+        for row in ws[rng]:
+            for c in row:
+                if type(c).__name__ == "MergedCell":
+                    continue
+                if c.value is not None and not (isinstance(c.value, str) and c.value.startswith("=")):
+                    c.value = None
+
+
+def after(ws, label):
+    """Address of the value cell that sits to the right of a label (skips merged label area)."""
+    for m in ws.merged_cells.ranges:
+        if label in m:
+            return f"{CL(m.max_col + 1)}{m.min_row}"
+    c = ws[label]
+    return f"{CL(c.column + 1)}{c.row}"
+
+
+def d_only(rows):
+    d = rows[0]["date"]
+    return dt.datetime(d.year, d.month, d.day)
+
+
+def ccid(rows):
+    s = next(r["name"] for r in rows if re.search(r"-STD-A$", r["name"]))
+    s = re.sub(r"-STD-A$", "", s)
+    s = re.sub(r"^M-\d+-\d+-K[23]EDTA-", "", s)
+    return re.sub(r"^(\d{8})-WHOLE BLOOD-", r"\1-", s)
+
+
+def lv(cx, rows, pat, n, tag):
+    q = level(rows, pat)
+    if len(q) != n:
+        cx.warn.append(f"{tag}: pattern '{pat}' found {len(q)} samples, expected {n}")
+    return q
+
+
+def header(cx, ws, rows, date_lbl, cc_lbl):
+    cx.setv(ws, after(ws, date_lbl), d_only(rows), "date of acquisition from export")
+    cx.setv(ws, after(ws, cc_lbl), ccid(rows), "CC ID from export sample names")
+    if cx.opts.get("instrument"):
+        inst = {"Sel-Batch": "C4", "ME-Batch": "C4", "Rec-Batch": "C4", "Sensitivity": "C3",
+                "RIR": "C6", "BSS": "C5", "WBS": "C3", "Conmed": "C5", "Stabilities": "E3"}.get(ws.title)
+        if inst:
+            cx.setv(ws, after(ws, inst), cx.opts["instrument"], "instrument ID entered by user")
+
+
+def calib(cx, ws, rows, info, calc_row, acc_row, cols, stat_cells, why):
+    for c, r in zip(cols, std(rows)):
+        cx.setv(ws, f"{c}{calc_row}", r["calc"], why)
+        cx.setv(ws, f"{c}{acc_row}", r["acc"], why)
+    for a, k in zip(stat_cells, ("intercept", "slope", "r")):
+        cx.setv(ws, a, info[k], why)
+
+
+# =====================================================================================
+# 3. Template repair (idempotent: only changes what is still wrong)
+# =====================================================================================
+TYPOS = {"concentraion": "concentration", "Extraxted": "Extracted", "Sability": "Stability",
+         "Comparision": "Comparison", "comparision": "comparison", "Analyter": "Analyte",
+         "Estabilished": "Established", "enterd": "entered"}
+
+
+def repair_template(cx):
+    wb = cx.wb
+    for w in wb:                                     # defined names that point to #REF!
+        for n in list(w.defined_names.keys()):
+            if "#REF" in str(w.defined_names[n].attr_text):
+                del w.defined_names[n]
+    for n in list(wb.defined_names.keys()):
+        if "#REF" in str(wb.defined_names[n].attr_text):
+            del wb.defined_names[n]
+
+    s = wb["Summary"]
+    sets = {
+        "D11": '=IF(COUNT(Selectivity!K6:K21)=0,"",IF(AND(MAX(Selectivity!K6:K21)<=20,MAX(Selectivity!L6:L21)<=5),"Accepted","Not accepted"))',
+        "D12": '=IF(COUNT(Specificity!F6:F21)=0,"",IF(AND(MAX(Specificity!F6:F21)<=20,MAX(Specificity!H6:H21)<=5),"Accepted","Not accepted"))',
+        "D13": '=IF(COUNT(ME!F14:M14)=0,"",IF(AND(MAX(ME!F13:M13)<=15,MIN(ME!F14:M14)>=85,MAX(ME!F14:M14)<=115),"Accepted","Not accepted"))',
+        "D14": '=IF(COUNT(ME!F25:M25)=0,"",IF(AND(MAX(ME!F24:M24)<=15,MIN(ME!F25:M25)>=85,MAX(ME!F25:M25)<=115),"Accepted","Not accepted"))',
+        "D53": '=IF(Sensitivity!H20="","",FIXED(Sensitivity!H20)&"%")',
+        "D54": '=IF(Sensitivity!H21="","",FIXED(Sensitivity!H21)&"%")',
+        "D63": '=IF(DI!I19="","",FIXED(DI!I19)&"%")', "D64": '=IF(DI!I20="","",FIXED(DI!I20)&"%")',
+        "D65": '=IF(DI!H19="","",FIXED(DI!H19)&"%")', "D66": '=IF(DI!H20="","",FIXED(DI!H20)&"%")',
     }
+    for a, f in sets.items():
+        cx.setv(s, a, f, "repair: typed/broken/swapped Summary formula")
+    for r in list(range(33, 38)) + list(range(48, 53)) + list(range(198, 202)):
+        v = s[f"D{r}"].value
+        if isinstance(v, str) and "#REF" in v:
+            cx.setv(s, f"D{r}", None, "repair: #REF! cell cleared")
+    for a in ("E33", "E48", "E198"):
+        v = s[a].value
+        if isinstance(v, str) and ("D33" in v or "D48" in v or "D200" in v):
+            cx.setv(s, a, None, "repair: narrative of cleared #REF! cells")
 
-    in_table = False
-    col_map = {}
+    b = wb["BSS"]
+    for addr, src in zip(("D13", "F13", "H13", "J13", "L13"), "GHIJK"):
+        v = b[addr].value
+        if isinstance(v, str) and "#REF" in v:
+            cx.setv(b, addr, f'=IF(\'INTRA-Inter\'!{src}5="","",\'INTRA-Inter\'!{src}5)', "repair: #REF!")
 
-    for line in lines:
-        if not line.strip():
-            continue
-        cols = line.split("\t")
-        first = cols[0].strip().lower()
+    c = wb["Conmed"]
+    cx.setv(c, "E19", "Analyte", "repair: label copy error")
+    for r in range(20, 28):
+        cx.setv(c, f"J{r}", f'=IF(E{r}="","",IF(H$26="","",IF(ISERR(E{r}/H$26*100),"",E{r}/H$26*100)))',
+                "repair: rows 25-27 used a different divisor")
 
-        if not in_table:
-            if first.startswith("peak name:"):
-                # 2nd Peak Name line is the analyte (1st is IS)
-                data["analyte"] = cols[0].strip()[10:].strip()
-            elif len(cols) >= 2:
-                if first == "intercept":
-                    data["intercept"] = parse_float(cols[1])
-                elif first == "slope":
-                    data["slope"] = parse_float(cols[1])
-                elif first == "correlation coefficient":
-                    data["r_val"] = parse_float(cols[1])
+    st = wb["Stabilities"]
+    for i, col in enumerate("FGHIJKLM"):
+        cx.setv(st, f"{col}7", f'=IF(\'CC curve\'!{CL(7 + i)}6="","",\'CC curve\'!{CL(7 + i)}6)',
+                "repair: link to CC curve nominal")
+    for r, a in {28: "F4", 82: "E64", 102: "E84", 122: "E104", 142: "E124", 162: "E144", 182: "E164"}.items():
+        f = st[f"M{r}"].value
+        if isinstance(f, str):
+            cx.setv(st, f"M{r}", re.sub(r"\bF\d+(?==\")", a, f), "repair: duration formula anchor")
 
-            if first == "sample name":
-                for idx, h in enumerate(cols):
-                    hl = h.strip().lower()
-                    if hl == "sample name":
-                        col_map["name"] = idx
-                    elif hl in ("filetype", "sample type"):
-                        col_map["type"] = idx
-                    elif hl in ("date of acq.", "acquisition date"):
-                        col_map["date"] = idx
-                    elif hl == "area" or hl.startswith("analyte peak area"):
-                        col_map["area"] = idx
-                    elif hl == "conc." or hl.startswith("analyte concentration"):
-                        col_map["nom"] = idx
-                        if "pg/ml" in hl:
-                            data["unit"] = "pg/mL"
-                        elif "ng/ml" in hl:
-                            data["unit"] = "ng/mL"
-                        elif "ug/ml" in hl or "µg/ml" in hl:
-                            data["unit"] = "µg/mL"
-                    elif hl in ("s/n", "analyte signal to noise"):
-                        col_map["sn"] = idx
-                    elif hl in ("analyte/is area", "area ratio"):
-                        col_map["ratio"] = idx
-                    elif hl == "is area" or hl.startswith("is peak area"):
-                        col_map["is_area"] = idx
-                    elif hl == "use record":
-                        col_map["use_rec"] = idx
-                    elif hl == "calc.conc." or hl.startswith("calculated concentration"):
-                        col_map["calc"] = idx
-                    elif hl == "accuracy" or hl.startswith("accuracy"):
-                        col_map["acc"] = idx
-                in_table = True
-            continue
+    sel = wb["Selectivity"]
+    cx.setv(sel, "N22", '=IF(ISERR(AVERAGE(N6:N21)),"",AVERAGE(N6:N21))', "repair: average over IS-area column only")
 
-        if "name" not in col_map or len(cols) <= col_map.get("calc", 0):
-            continue
-
-        def get_c(key: str) -> str:
-            idx = col_map.get(key, -1)
-            return cols[idx].strip() if 0 <= idx < len(cols) else ""
-
-        s_raw = get_c("name")
-        s_up = s_raw.upper()
-        acq_str = get_c("date")
-
-        row_obj = {
-            "name": s_raw,
-            "upper": s_up,
-            "type": get_c("type").upper(),
-            "date": acq_str,
-            "area": parse_float(get_c("area")),
-            "nom": parse_float(get_c("nom")),
-            "sn": parse_float(get_c("sn")),
-            "ratio": parse_float(get_c("ratio")),
-            "is_area": parse_float(get_c("is_area")),
-            "use_rec": get_c("use_rec"),
-            "calc": parse_float(get_c("calc")),
-            "acc": parse_float(get_c("acc")),
-        }
-        data["rows"].append(row_obj)
-
-        if data["acq_date"] is None and acq_str:
-            date_part = acq_str.split(" ")[0]
-            for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%m/%d/%Y", "%Y-%m-%d"):
-                try:
-                    data["acq_date"] = datetime.strptime(date_part, fmt)
-                    break
-                except ValueError:
-                    pass
-
-        if not data["mv_no"] and "M-" in s_up:
-            data["mv_no"] = extract_mv_no(s_up)
-
-        if not data["cc_id"] and s_up.endswith("-STD-A"):
-            data["cc_id"] = re.sub(r"-STD-A$", "", s_raw, flags=re.IGNORECASE)
-
-        if s_up.endswith("-STD-I"):
-            data["has_std_i"] = True
-
-    return data
+    n = 0
+    for w in wb:
+        for row in w.iter_rows():
+            for cell in row:
+                v = cell.value
+                if isinstance(v, str):
+                    nv = v
+                    for a, b2 in TYPOS.items():
+                        nv = nv.replace(a, b2)
+                    if nv != v:
+                        cell.value, n = nv, n + 1
+    if n:
+        cx.log.append(("(all sheets)", "typos", "", "", f"{n} cells corrected"))
 
 
-# ==============================================================================
-# 3. MERGED-CELL-SAFE OPENPYXL HELPERS
-# ==============================================================================
-def get_anchor(ws, row: int, col: int):
-    """If (row, col) is inside a merged range, return its top-left (min_row, min_col)."""
-    for rng in ws.merged_cells.ranges:
-        if rng.min_row <= row <= rng.max_row and rng.min_col <= col <= rng.max_col:
-            return rng.min_row, rng.min_col
-    return row, col
+# =====================================================================================
+# 4. Fillers (one per experiment)
+# =====================================================================================
+PA_ROW = {"PA01": 0, "PA02": 1, "PA03": 2, "PA04": 3}
 
 
-def safe_write(ws, row: int, col: int, val):
-    ar, ac = get_anchor(ws, row, col)
-    ws.cell(ar, ac).value = val
+def fill_pa(cx, key, info, rows):
+    wb = cx.wb
+    i = PA_ROW[key]
+    cc, ii = wb["CC curve"], wb["INTRA-Inter"]
+    r = 7 + i
+    s = std(rows)
+    cx.setv(cc, f"C{r}", rows[0]["date"], "acquisition date from export")
+    cx.setv(cc, f"E{r}", f"PA-0{i + 1}", "experiment label")
+    cx.setv(cc, f"F{r}", ccid(rows), "CC ID from export")
+    if cx.opts.get("instrument"):
+        cx.setv(cc, f"D{r}", cx.opts["instrument"], "instrument ID entered by user")
+    for c, x in zip("GHIJKLMN", s):
+        cx.setv(cc, f"{c}{r}", x["calc"], f"PA-0{i + 1} export")
+        if i == 0:
+            cx.setv(cc, f"{c}6", x["conc"], "nominal conc. from export")
+    cx.setv(cc, f"O{r}", info["slope"], "export")
+    cx.setv(cc, f"P{r}", info["intercept"], "export")
+    cx.setv(cc, f"Q{r}", info["r"], "export")
+    blk = 7 + 10 * i
+    for col, lvn in zip("GHIJK", ("LLOQC", "LQC", "MMQC", "MQC", "HQC")):
+        q = lv(cx, rows, r"K[23]EDTA-%s-\d+$" % lvn, 6, key)
+        for j, x in enumerate(q[:6]):
+            cx.setv(ii, f"{col}{blk + j}", x["calc"], f"PA-0{i + 1} export {lvn}")
+        if i == 0 and q:
+            cx.setv(ii, f"{col}5", q[0]["conc"], "QC nominal from export")
+
+    if key == "PA03":                                   # Sensitivity
+        ws = wb["Sensitivity"]
+        header(cx, ws, rows, "E3", "G3")
+        calib(cx, ws, rows, info, 7, 8, "DEFGHIJK", ["M6", "M7", "M8"], "PA-03 export")
+        q = lv(cx, rows, r"FRQC-\d+-LLOQ-\d+$", 6, "Sensitivity")
+        for j, x in enumerate(q[:6]):
+            cx.setv(ws, f"H{12 + j}", x["calc"], "sensitivity LLOQ QC")
+    if key == "PA04":                                   # Dilution integrity
+        ws = wb["DI"]
+        calib(cx, ws, rows, info, 5, 6, "DEFGHIJK", ["M4", "M5", "M6"], "PA-04 export")
+        for col, t in zip("HI", ("4T", "2T")):
+            q = lv(cx, rows, r"DI-%s-\d+$" % t, 6, "DI " + t)
+            if q:
+                cx.setv(ws, f"{col}9", q[0]["conc"], "DI nominal")
+            for j, x in enumerate(q[:6]):
+                cx.setv(ws, f"{col}{11 + j}", x["calc"], "DI " + t)
+    if i == len(PA_ROW) - 1 or key == "PA04":
+        for a, k in zip(("O1", "O2", "O3"), ("intercept", "slope", "r")):
+            cx.setv(cc, a, info[k], "latest CC statistics")
 
 
-def safe_clear(ws, coord_list):
-    """Clears values across a list of Excel range strings without breaking merges."""
-    for addr in coord_list:
-        min_c, min_r, max_c, max_r = range_boundaries(addr)
-        for r in range(min_r, max_r + 1):
-            for c in range(min_c, max_c + 1):
-                safe_write(ws, r, c, None)
+def batch_sheet(cx, ws, rows, info):
+    header(cx, ws, rows, "F4", "J4")
+    calib(cx, ws, rows, info, 8, 9, "DEFGHIJK", ["N7", "N8", "N9"], ws.title + " export")
+    for col, l in zip("HIJ", ("LQC", "MQC", "HQC")):
+        q = lv(cx, rows, r"FRQC-\d+-%s-\d+$" % l, 2, ws.title)
+        for j, x in enumerate(q[:2]):
+            cx.setv(ws, f"{col}{14 + j}", x["calc"], ws.title + " export QC")
 
 
-def copy_style(src_cell, dst_cell):
-    if src_cell.has_style:
-        dst_cell.font = copy(src_cell.font)
-        dst_cell.border = copy(src_cell.border)
-        dst_cell.fill = copy(src_cell.fill)
-        dst_cell.number_format = src_cell.number_format
-        dst_cell.alignment = copy(src_cell.alignment)
+def fill_sel(cx, info, rows):
+    wb = cx.wb
+    batch_sheet(cx, wb["Sel-Batch"], rows, info)
+    ws, sp = wb["Selectivity"], wb["Specificity"]
+    cx.setv(ws, "I3", d_only(rows), "date from export")
+    cx.clear(ws, "D6:I21"); cx.clear(ws, "M6:N21"); cx.clear(sp, "D6:E21"); cx.clear(sp, "G6:G21")
+    lots = {}
+    for x in rows:
+        m = re.match(r"^\d+-(BLK|LLOQ|IS|MQC)-(NRPL.+)$", x["name"])
+        if m:
+            lots.setdefault(squash(m.group(2)), {"name": m.group(2)})[m.group(1)] = x
+    sel = [d for d in lots.values() if "BLK" in d and "LLOQ" in d]
+    for j, d in enumerate(sel[:16]):
+        r = 6 + j
+        cx.setv(ws, f"D{r}", d["name"], "lot from export")
+        cx.setv(ws, f"E{r}", int(d["BLK"]["area"]), "blank analyte area")
+        cx.setv(ws, f"F{r}", int(d["BLK"]["isarea"]), "blank IS area")
+        cx.setv(ws, f"G{r}", int(d["LLOQ"]["area"]), "LLOQ analyte area")
+        cx.setv(ws, f"H{r}", int(d["LLOQ"]["isarea"]), "LLOQ IS area")
+        cx.setv(ws, f"I{r}", d["LLOQ"]["sn"], "LLOQ S/N")
+    if len(sel) > 16:
+        cx.warn.append("Selectivity: more than 16 lots, extras skipped")
+    ccq = std(rows) + level(rows, r"FRQC-\d+-(LQC|MQC|HQC)-\d+$")
+    for j, x in enumerate(ccq[:16]):
+        rid = re.sub(r"^\d{8}-FR(CC|QC)-\d+-", "", x["name"])
+        cx.setv(ws, f"M{6 + j}", rid, "CC/QC ID")
+        cx.setv(ws, f"N{6 + j}", is_area_cell(x, is_lloq=(j == 0)),
+                "IS area of CC/QC (failed samples carry * and are excluded from the mean)")
+    spec = [d for d in lots.values() if "IS" in d and "MQC" in d]
+    cx.setv(sp, "F4", int(std(rows)[0]["area"]), "analyte area in STD A")
+    for j, d in enumerate(spec[:16]):
+        r = 6 + j
+        cx.setv(sp, f"D{r}", d["name"], "lot from export")
+        cx.setv(sp, f"E{r}", int(d["IS"]["area"]), "analyte area in blank+IS sample")
+        cx.setv(sp, f"G{r}", int(d["MQC"]["isarea"]), "IS area in MQC-without-IS sample")
 
 
-def configure_cc_table(ws, r_header: int, wide_cc: bool, has_9_stds: bool):
-    """Dynamically toggles wide CC tables (Conmed, ME) between 8-pt (A-H) and 9-pt (A-I)."""
-    if not wide_cc:
-        return
-
-    # Unmerge any existing merges in B..C across the 6 CC rows
-    to_unmerge = [
-        str(rng)
-        for rng in list(ws.merged_cells.ranges)
-        if rng.min_row >= r_header and rng.max_row <= r_header + 5 and rng.min_col == 2 and rng.max_col == 3
-    ]
-    for m_addr in to_unmerge:
-        ws.unmerge_cells(m_addr)
-
-    if has_9_stds:
-        for idx, lbl in enumerate(["A", "B", "C", "D", "E", "F", "G", "H", "I"]):
-            ws.cell(r_header, 2 + idx).value = lbl
-        for r in range(r_header, r_header + 6):
-            src = ws.cell(r, 4)
-            copy_style(src, ws.cell(r, 2))
-            copy_style(src, ws.cell(r, 3))
-    else:
-        for r in range(r_header, r_header + 6):
-            ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=3)
-        ws.cell(r_header, 2).value = "A"
-        for idx, lbl in enumerate(["B", "C", "D", "E", "F", "G", "H"]):
-            ws.cell(r_header, 4 + idx).value = lbl
-
-
-def get_std_col(sample_upper: str, wide_cc: bool, has_9_stds: bool) -> int:
-    std_map = {f"-STD-{ch}": idx for idx, ch in enumerate("ABCDEFGHI", start=1)}
-    idx = std_map.get(sample_upper[-6:], 0)
-    if idx == 0:
-        return 0
-    if wide_cc:
-        if has_9_stds:
-            return idx + 1  # B..J
-        return (2 if idx == 1 else idx + 2) if idx <= 8 else 0
-    return (idx + 1) if idx <= 8 else 0
-
-
-def calc_col_stats(ws, col: int, r1: int, r2: int, nom: float, r_mean: int, r_sd: int, r_cv: int, r_acc: int, r_cnt: int):
-    vals = [ws.cell(r, col).value for r in range(r1, r2 + 1) if isinstance(ws.cell(r, col).value, (int, float))]
-    safe_write(ws, r_cnt, col, len(vals))
-    if vals:
-        avg_v = mean(vals)
-        safe_write(ws, r_mean, col, round(avg_v, 3))
-        if nom > 0:
-            safe_write(ws, r_acc, col, round((avg_v / nom) * 100, 2))
-    if len(vals) > 1:
-        sd_v = stdev(vals)
-        safe_write(ws, r_sd, col, round(sd_v, 4))
-        if avg_v > 0:
-            safe_write(ws, r_cv, col, round((sd_v / avg_v) * 100, 2))
-
-
-def calc_area_stats(ws, col: int, r1: int, r2: int, r_mean: int, r_sd: int, r_cv: int, r_cnt: int):
-    vals = [ws.cell(r, col).value for r in range(r1, r2 + 1) if isinstance(ws.cell(r, col).value, (int, float))]
-    safe_write(ws, r_cnt, col, len(vals))
-    if vals:
-        avg_v = mean(vals)
-        safe_write(ws, r_mean, col, round(avg_v))
-    if len(vals) > 1:
-        sd_v = stdev(vals)
-        safe_write(ws, r_sd, col, round(sd_v, 1))
-        if avg_v > 0:
-            safe_write(ws, r_cv, col, round((sd_v / avg_v) * 100, 2))
-
-
-# ==============================================================================
-# 4. SHARED CC, QC & TOP CHECKLIST POPULATOR
-# ==============================================================================
-def populate_cc_and_qcs(ws, d: dict, exp_name: str, r_meta: int, r_cc_nom: int, wide_cc: bool, r_qc_nom: int, r_qc_data: int, col_lqc: int):
-    reg_col = 12 if wide_cc else 11
-    if d["acq_date"]:
-        safe_write(ws, r_meta, 6 if wide_cc else 5, d["acq_date"])
-    safe_write(ws, r_meta, 9 if wide_cc else 8, d["cc_id"])
-    safe_write(ws, r_cc_nom - 1, reg_col, d["intercept"])
-    safe_write(ws, r_cc_nom + 1, reg_col, d["slope"])
-    safe_write(ws, r_cc_nom + 3, reg_col, d["r_val"])
-
-    configure_cc_table(ws, r_cc_nom - 1, wide_cc, d["has_std_i"])
-
-    is_list = []
-    std_a_area = 0.0
-    cc_inj = cc_acc = 0
-    failed_cc = []
-    qc_rows = {"LQC": r_qc_data, "MQC": r_qc_data, "HQC": r_qc_data}
-    qc_inj = {"LQC": 0, "MQC": 0, "HQC": 0}
-    qc_pass = {"LQC": 0, "MQC": 0, "HQC": 0}
-    qc_cols = {"LQC": col_lqc, "MQC": col_lqc + 1, "HQC": col_lqc + 2}
-    blk_area = blk_is = blk_is_ana = mph_area = mph_is = 0.0
-
-    for row in d["rows"]:
-        sn = row["upper"]
-        if row["type"] == "STANDARD":
-            cc_col = get_std_col(sn, wide_cc, d["has_std_i"])
-            if cc_col > 0 or sn.endswith("-STD-I"):
-                cc_inj += 1
-                if cc_col > 0:
-                    if cc_col == 2:
-                        std_a_area = row["area"]
-                    tol = 0.20 if cc_col == 2 else 0.15
-                    safe_write(ws, r_cc_nom, cc_col, row["nom"])
-                    safe_write(ws, r_cc_nom + 1, cc_col, round(row["nom"] * (1 - tol), 3))
-                    safe_write(ws, r_cc_nom + 2, cc_col, round(row["nom"] * (1 + tol), 3))
-                    safe_write(ws, r_cc_nom + 3, cc_col, row["calc"])
-                    safe_write(ws, r_cc_nom + 4, cc_col, row["acc"])
-                if row["use_rec"] == "1":
-                    cc_acc += 1
-                    is_list.append(row["is_area"])
-                else:
-                    failed_cc.append(sn[-5:])
-
-        elif row["type"] == "QUALITY CONTROL":
-            for lvl in ("LQC", "MQC", "HQC"):
-                if f"-{lvl}-" in sn and qc_rows[lvl] <= r_qc_data + 1:
-                    qc_inj[lvl] += 1
-                    c_idx = qc_cols[lvl]
-                    safe_write(ws, r_qc_nom, c_idx, row["nom"])
-                    safe_write(ws, r_qc_nom + 1, c_idx, round(row["nom"] * 0.85, 3))
-                    safe_write(ws, r_qc_nom + 2, c_idx, round(row["nom"] * 1.15, 3))
-                    safe_write(ws, qc_rows[lvl], c_idx, row["calc"])
-                    qc_rows[lvl] += 1
-                    if 85 <= row["acc"] <= 115:
-                        qc_pass[lvl] += 1
-                    if row["use_rec"] == "1":
-                        is_list.append(row["is_area"])
-                    break
-
-        elif sn.endswith("-BLK"):
-            blk_area, blk_is = row["area"], row["is_area"]
-        elif sn.endswith("-BLK+IS"):
-            blk_is_ana = row["area"]
-        elif sn.endswith("-MPH"):
-            mph_area, mph_is = row["area"], row["is_area"]
-
-    for lvl in ("LQC", "MQC", "HQC"):
-        safe_write(ws, r_qc_data + 2, qc_cols[lvl], qc_inj[lvl])
-
-    mean_is = mean(is_list) if is_list else 0.0
-
-    # Top Verification Checklist (Rows 1–24)
-    safe_write(ws, 1, 2, d["mv_no"])
-    safe_write(ws, 1, 6, exp_name)
-    safe_write(ws, 2, 2, std_a_area)
-    safe_write(ws, 2, 9, round(mean_is))
-    safe_write(ws, 4, 5, blk_area)
-    if std_a_area > 0:
-        safe_write(ws, 4, 8, round(blk_area / std_a_area * 100, 2))
-    safe_write(ws, 5, 5, blk_is)
-    if mean_is > 0:
-        safe_write(ws, 5, 8, round(blk_is / mean_is * 100, 2))
-    safe_write(ws, 6, 5, blk_is_ana)
-    if std_a_area > 0:
-        safe_write(ws, 6, 8, round(blk_is_ana / std_a_area * 100, 2))
-    safe_write(ws, 7, 5, mph_area)
-    if std_a_area > 0:
-        safe_write(ws, 7, 8, round(mph_area / std_a_area * 100, 2))
-    safe_write(ws, 8, 5, mph_is)
-    if mean_is > 0:
-        safe_write(ws, 8, 8, round(mph_is / mean_is * 100, 2))
-    safe_write(ws, 11, 3, d["cc_id"])
-    safe_write(ws, 11, 9, d["r_val"])
-    safe_write(ws, 12, 3, cc_inj)
-    safe_write(ws, 12, 8, cc_acc)
-    safe_write(ws, 13, 4, ", ".join(failed_cc) if failed_cc else "None")
-    safe_write(ws, 14, 6, "Accepted" if (cc_acc >= 6 and d["r_val"] >= 0.99) else "Not Accepted")
-    safe_write(ws, 18, 4, qc_inj["LQC"]); safe_write(ws, 18, 7, qc_pass["LQC"])
-    safe_write(ws, 20, 4, qc_inj["MQC"]); safe_write(ws, 20, 7, qc_pass["MQC"])
-    safe_write(ws, 21, 4, qc_inj["HQC"]); safe_write(ws, 21, 7, qc_pass["HQC"])
-
-    return std_a_area, is_list, mean_is
-
-
-# ==============================================================================
-# 5. SHEET-SPECIFIC IMPORTERS
-# ==============================================================================
-def import_conmed(wb, d: dict) -> str:
-    ws = wb["Conmed"]
-    safe_clear(ws, ["B29:J33", "L28:L33", "F27:G27", "I27:J27", "L27", "B38:D40", "B42:D44", "A48:I54", "I55"])
-
-    if d["analyte"]:
-        safe_write(ws, 26, 1, f"Table 28: Concomitant Medications for {d['analyte'].title()}")
-    safe_write(ws, 27, 12, d["unit"])
-
-    _, is_list, mean_is = populate_cc_and_qcs(ws, d, "Concomitant Medications", 27, 29, True, 38, 42, 2)
-
-    conmed_r = 48
-    lloq_r = 48
-    lloq_areas = []
-    for row in d["rows"]:
-        if "CONMED" in row["upper"] and conmed_r <= 54:
-            safe_write(ws, conmed_r, 1, conmed_r - 47)
-            safe_write(ws, conmed_r, 2, row["name"])
-            safe_write(ws, conmed_r, 3, row["area"])
-            safe_write(ws, conmed_r, 4, row["is_area"])
-            conmed_r += 1
-        elif "-LLOQ-" in row["upper"] and lloq_r <= 53:
-            safe_write(ws, lloq_r, 7, row["area"])
-            lloq_areas.append(row["area"])
-            lloq_r += 1
-
-    mean_lloq = mean(lloq_areas) if lloq_areas else 0.0
-    if lloq_areas:
-        safe_write(ws, 54, 7, round(mean_lloq))
-
-    safe_write(ws, 55, 9, round(mean_is))
-    for idx, is_val in enumerate(is_list[:14], start=1):
-        if idx <= 7:
-            safe_write(ws, 47 + idx, 8, is_val)
-        else:
-            safe_write(ws, 47 + (idx - 7), 9, is_val)
-
-    for r in range(48, conmed_r):
-        a_val = ws.cell(r, 3).value or 0.0
-        i_val = ws.cell(r, 4).value or 0.0
-        if mean_lloq > 0:
-            safe_write(ws, r, 5, round(a_val / mean_lloq * 100, 2))
-        if mean_is > 0:
-            safe_write(ws, r, 6, round(i_val / mean_is * 100, 2))
-
-    cc_mode = "9 Standards (A–I)" if d["has_std_i"] else "8 Standards (A–H)"
-    return (
-        f"Conmed updated | Analyte: {d['analyte']} ({d['unit']}) | {cc_mode} | "
-        f"Conmeds: {conmed_r - 48} | Mean LLOQ: {round(mean_lloq)} | Mean IS (N={len(is_list)}): {round(mean_is)}"
-    )
-
-
-def import_selectivity(wb, d: dict) -> str:
-    ws = wb["Selectivity-Specificity"]
-    safe_clear(ws, ["B30:I34", "K29:K34", "E28:F28", "H28:I28", "D37:F43", "A52:L63", "B72:F77", "D69", "F69"])
-
-    std_a_area, is_list, mean_is = populate_cc_and_qcs(ws, d, "Selectivity & Specificity", 28, 30, False, 37, 41, 4)
-    if d["acq_date"]:
-        safe_write(ws, 49, 7, d["acq_date"])
-
-    safe_write(ws, 63, 12, round(mean_is))
-    for idx, is_val in enumerate(is_list[:14], start=1):
-        safe_write(ws, 51 + (idx if idx <= 7 else idx - 7), 11 if idx <= 7 else 12, is_val)
-
-    blk_map, lloq_map = {}, {}
-    spec_lots = {}
-
-    for row in d["rows"]:
-        sn = row["upper"]
-        lot = extract_matrix_id(row["name"])
-        if ("SPEC" in sn or "BMX" in sn) and "BLK+IS" in sn:
-            spec_lots.setdefault(lot, {})["blk_is"] = row["area"]
-        elif "MQC" in sn and any(t in sn for t in ("WITHOUT", "WOIS", "NOIS")):
-            spec_lots.setdefault(lot, {})["mqc_wois"] = row["is_area"]
-        elif "BMX" in sn or "SEL" in sn:
-            if "LLOQ" in sn:
-                lloq_map[lot] = row
-            elif "BLK" in sn or "BLANK" in sn:
-                blk_map[lot] = row
-
-    sel_r = 52
-    for lot, b_row in blk_map.items():
-        if sel_r > 63:
-            break
-        safe_write(ws, sel_r, 1, sel_r - 51)
-        safe_write(ws, sel_r, 2, lot)
-        safe_write(ws, sel_r, 3, b_row["area"])
-        safe_write(ws, sel_r, 4, b_row["is_area"])
-        if lot in lloq_map:
-            l_row = lloq_map[lot]
-            safe_write(ws, sel_r, 5, l_row["area"])
-            safe_write(ws, sel_r, 6, l_row["is_area"])
-            safe_write(ws, sel_r, 7, l_row["sn"])
-            safe_write(ws, sel_r, 8, l_row["ratio"])
-            if l_row["area"] > 0:
-                safe_write(ws, sel_r, 9, round(b_row["area"] / l_row["area"] * 100, 2))
-        if mean_is > 0:
-            safe_write(ws, sel_r, 10, round(b_row["is_area"] / mean_is * 100, 2))
-        sel_r += 1
-
-    safe_write(ws, 69, 4, std_a_area)
-    safe_write(ws, 69, 6, round(mean_is))
-    for idx, (lot, vals) in enumerate(list(spec_lots.items())[:6]):
-        r = 72 + idx
-        safe_write(ws, r, 2, lot)
-        if "blk_is" in vals:
-            safe_write(ws, r, 3, vals["blk_is"])
-            if std_a_area > 0:
-                safe_write(ws, r, 4, round(vals["blk_is"] / std_a_area * 100, 2))
-        if "mqc_wois" in vals:
-            safe_write(ws, r, 5, vals["mqc_wois"])
-            if mean_is > 0:
-                safe_write(ws, r, 6, round(vals["mqc_wois"] / mean_is * 100, 2))
-
-    return f"Selectivity-Specificity updated | Selectivity lots: {sel_r - 52} | Specificity lots: {min(len(spec_lots), 6)}"
-
-
-def import_me(wb, d: dict) -> str:
+def fill_me(cx, info, rows):
+    wb = cx.wb
+    batch_sheet(cx, wb["ME-Batch"], rows, info)
     ws = wb["ME"]
-    safe_clear(ws, ["B30:J34", "L29:L34", "F28:G28", "I28:J28", "B38:D44", "B50:I58", "B61:I69"])
-    populate_cc_and_qcs(ws, d, "Matrix Effect", 28, 30, True, 38, 42, 2)
-
-    lqc_nom = ws.cell(38, 2).value or 0.0
-    hqc_nom = ws.cell(38, 4).value or 0.0
-    if lqc_nom:
-        safe_write(ws, 49, 4, lqc_nom); safe_write(ws, 49, 7, round(lqc_nom * 0.85, 3)); safe_write(ws, 49, 9, round(lqc_nom * 1.15, 3))
-    if hqc_nom:
-        safe_write(ws, 60, 4, hqc_nom); safe_write(ws, 60, 7, round(hqc_nom * 0.85, 3)); safe_write(ws, 60, 9, round(hqc_nom * 1.15, 3))
-
-    lqc_lots, hqc_lots = {}, {}
-    for row in d["rows"]:
-        sn = row["upper"]
-        if ("ME" in sn or "BMX" in sn) and row["type"] != "QUALITY CONTROL":
-            lot = extract_matrix_id(row["name"])
-            if "LQC" in sn:
-                lqc_lots.setdefault(lot, []).append(row["calc"])
-            elif "HQC" in sn:
-                hqc_lots.setdefault(lot, []).append(row["calc"])
-
-    for idx, (lot, vals) in enumerate(list(lqc_lots.items())[:8]):
-        c = 2 + idx
-        safe_write(ws, 50, c, lot)
-        for ri, v in enumerate(vals[:3]):
-            safe_write(ws, 51 + ri, c, v)
-        calc_col_stats(ws, c, 51, 53, lqc_nom, 54, 55, 56, 57, 58)
-
-    for idx, (lot, vals) in enumerate(list(hqc_lots.items())[:8]):
-        c = 2 + idx
-        safe_write(ws, 61, c, lot)
-        for ri, v in enumerate(vals[:3]):
-            safe_write(ws, 62 + ri, c, v)
-        calc_col_stats(ws, c, 62, 64, hqc_nom, 65, 66, 67, 68, 69)
-
-    return f"ME updated | LQC lots: {min(len(lqc_lots), 8)} | HQC lots: {min(len(hqc_lots), 8)}"
+    lots = []
+    for x in rows:
+        m = re.search(r"(BMX-\d+(?:\s*\([A-Z]\))*)\s*-(LQC|HQC)-\d+$", x["name"])
+        if m:
+            lot = re.sub(r"\s+", " ", m.group(1)).strip()
+            if lot not in lots:
+                lots.append(lot)
+    cx.clear(ws, "F8:M10"); cx.clear(ws, "F19:M21")
+    for j, lot in enumerate(lots[:8]):
+        col = CL(6 + j)
+        cx.setv(ws, f"{col}6", lot, "matrix lot from export")
+        for lvn, r0 in (("LQC", 8), ("HQC", 19)):
+            q = [x for x in rows if squash(lot) in squash(x["name"]) and re.search(r"-%s-\d+$" % lvn, x["name"])]
+            if len(q) != 3:
+                cx.warn.append(f"ME {lot} {lvn}: {len(q)} replicates (expected 3)")
+            for k, x in enumerate(q[:3]):
+                cx.setv(ws, f"{col}{r0 + k}", x["calc"], f"ME {lvn}")
+    if len(lots) > 8:
+        cx.warn.append("ME: more than 8 matrix lots, extras skipped")
 
 
-def import_recovery(wb, d: dict) -> str:
+def fill_rec(cx, info, rows):
+    wb = cx.wb
+    batch_sheet(cx, wb["Rec-Batch"], rows, info)
     ws = wb["Recovery"]
-    safe_clear(ws, ["B30:I34", "K29:K34", "F28", "H28:I28", "B37:D43", "B50:G60", "B63:B68", "B74:C96"])
-    populate_cc_and_qcs(ws, d, "Recovery", 28, 30, False, 37, 41, 2)
-    if d["acq_date"]:
-        safe_write(ws, 28, 6, d["acq_date"])
+    cx.clear(ws, "D6:I11"); cx.clear(ws, "L6:M23")
+    P = lambda l: [x for x in rows if re.search(r"(^|-)PEXT-BMX-%s-\d+$" % l, x["name"])]
+    E = lambda l: [x for x in rows if re.search(r"(^|-)EXT-BMX-%s-\d+$" % l, x["name"])]
+    for l, (cp, ce) in {"LQC": ("D", "E"), "MQC": ("F", "G"), "HQC": ("H", "I")}.items():
+        p, e = P(l), E(l)
+        for j in range(min(6, len(p), len(e))):
+            cx.setv(ws, f"{cp}{6 + j}", int(p[j]["area"]), "post-extracted area")
+            cx.setv(ws, f"{ce}{6 + j}", int(e[j]["area"]), "extracted area")
+    iP = [x for l in ("LQC", "MQC", "HQC") for x in P(l)]
+    iE = [x for l in ("LQC", "MQC", "HQC") for x in E(l)]
+    for j in range(min(18, len(iP), len(iE))):
+        cx.setv(ws, f"L{6 + j}", int(iP[j]["isarea"]), "IS post-extracted area")
+        cx.setv(ws, f"M{6 + j}", int(iE[j]["isarea"]), "IS extracted area")
 
-    buckets = {k: [] for k in ("PL", "EL", "PM", "EM", "PH", "EH")}
-    for row in d["rows"]:
-        sn = row["upper"]
-        is_post = any(t in sn for t in ("POST", "UNEXT", "AQ"))
-        is_ext = ("EXT" in sn) and not is_post
-        if not (is_post or is_ext):
+
+def fill_rir(cx, info, rows):
+    ws = cx.wb["RIR"]
+    header(cx, ws, rows, "E6", "G6")
+    calib(cx, ws, rows, info, 10, 11, "DEFGHIJK", ["N9", "N10", "N11"], "RIR export")
+    for col, l in zip("EGIK", ("LQC", "MMQC", "MQC", "HQC")):
+        q = lv(cx, rows, r"K[23]EDTA-%s-\d+$" % l, 6, "RIR")
+        for j, x in enumerate(q[:6]):
+            cx.setv(ws, f"{col}{16 + j}", x["calc"], "RIR value")
+    ii = cx.wb["INTRA-Inter"]                            # initial values = PA-03 intra-batch results
+    for col, src in zip("DFHJ", "HIJK"):
+        for j in range(6):
+            v = ii[f"{src}{27 + j}"].value
+            if isinstance(v, (int, float)):
+                cx.setv(ws, f"{col}{16 + j}", v, "initial value = PA-03 result (INTRA-Inter)")
+
+
+def fill_ascot(cx, info, rows):
+    ws = cx.wb["Carryover"]
+    cx.setv(ws, "I9", rows[0]["date"], "date from export")
+    for r, x in zip(range(11, 15), rows[:4]):
+        cx.setv(ws, f"I{r}", int(x["area"]), x["name"])
+        cx.setv(ws, f"J{r}", int(x["isarea"]), x["name"])
+
+
+def fill_bss(cx, info, rows):
+    ws = cx.wb["BSS"]
+    header(cx, ws, rows, "E5", "G5")
+    calib(cx, ws, rows, info, 9, 10, "DEFGHIJK", ["N8", "N9", "N10"], "BSS export")
+    for col in "DFHJL":
+        cx.clear(ws, f"{col}15:{col}44")
+    for col, l in zip("DFHJL", ("LLOQC", "LQC", "MMQC", "MQC", "HQC")):
+        q = lv(cx, rows, r"K[23]EDTA-%s-\d+$" % l, 30, "BSS")
+        for j, x in enumerate(q[:30]):
+            cx.setv(ws, f"{col}{15 + j}", x["calc"], "BSS export")
+
+
+def fill_wbs(cx, info, rows):
+    ws = cx.wb["WBS"]
+    header(cx, ws, rows, "E3", "G3")
+    calib(cx, ws, rows, info, 8, 9, "DEFGHIJK", [after(ws, "L7"), after(ws, "L8"), after(ws, "L9")], "WBS export")
+    pats = {"F": r"FRQC-LQC-\d+$", "H": r"STABILITY-LQC-\d+$", "J": r"FRQC-HQC-\d+$", "L": r"STABILITY-HQC-\d+$"}
+    for col, pat in pats.items():
+        q = lv(cx, rows, pat, 6, "WBS")
+        for j, x in enumerate(q[:6]):
+            cx.setv(ws, f"{col}{14 + j}", x["calc"], "WBS export")
+        if q:
+            cx.setv(ws, f"{col}12", q[0]["conc"], "nominal conc. from export")
+
+
+def fill_conmed(cx, info, rows):
+    ws = cx.wb["Conmed"]
+    header(cx, ws, rows, "F5", "J5")
+    calib(cx, ws, rows, info, 9, 10, "DEFGHIJK", ["M8", "M9", "M10"], "CONMED export")
+    for col, l in zip("FGH", ("LQC", "MQC", "HQC")):
+        q = lv(cx, rows, r"FRQC-\d+-%s-\d+$" % l, 2, "Conmed")
+        for j, x in enumerate(q[:2]):
+            cx.setv(ws, f"{col}{15 + j}", x["calc"], "CONMED QC")
+    cx.clear(ws, "D20:F27"); cx.clear(ws, "G20:G25"); cx.clear(ws, "L20:M27")
+    cm = [x for x in rows if "CONMED" in x["name"]]
+    for j, x in enumerate(cm[:8]):
+        nm = re.sub(r"-M-\d+-\d+-BLANK$", "", re.sub(r"^\d{8}-CONMED-", "", x["name"]))
+        cx.setv(ws, f"D{20 + j}", nm, "co-medication sample")
+        cx.setv(ws, f"E{20 + j}", int(x["area"]), "blank analyte area")
+        cx.setv(ws, f"F{20 + j}", int(x["isarea"]), "blank IS area")
+    ll = lv(cx, rows, r"-LLOQ-\d+$", 6, "Conmed")
+    for j, x in enumerate(ll[:6]):
+        cx.setv(ws, f"G{20 + j}", int(x["area"]), "LLOQ analyte area (G:H merged)")
+    ccq = std(rows) + level(rows, r"FRQC-\d+-(LQC|MQC|HQC)-\d+$")
+    for j, x in enumerate(ccq[:16]):
+        cx.setv(ws, f"{'LM'[j // 8]}{20 + j % 8}", is_area_cell(x, is_lloq=(j == 0)),
+                "IS area of CC/QC (failed samples carry * and are excluded from the mean)")
+
+
+STAB_SECTIONS = {14: ("bench top", r"BTS"), 34: ("freeze-thaw ULTF", r"FT\d+-ULTF"), 51: ("freeze-thaw FRZ", r"FT\d+-FRZ"),
+                 68: ("long term ULTF", r"LTS-ULTF"), 88: ("long term FRZ", r"LTS-FRZ"), 108: ("wet extract RT", r"WES-RT"),
+                 128: ("wet extract refrigerated", r"WES-RFG"), 148: ("dry extract", r"DES(?:-RFG)?"), 168: ("in-injector", r"IIS")}
+
+
+def fill_stab(cx, info, rows):
+    ws = cx.wb["Stabilities"]
+    header(cx, ws, rows, "G3", "I3")
+    calib(cx, ws, rows, info, 8, 9, "FGHIJKLM", [after(ws, "N7"), after(ws, "N8"), after(ws, "N9")], "STABILITIES export")
+    for r0 in STAB_SECTIONS:                              # clear stale stability data
+        cx.clear(ws, f"J{r0}:J{r0 + 5}"); cx.clear(ws, f"N{r0}:N{r0 + 5}")
+    cx.clear(ws, "H14:H19"); cx.clear(ws, "L14:L19")
+    cL = lv(cx, rows, r"\d{8}-FRQC-\d+-LQC-\d+$", 6, "Stab comparison LQC")
+    cH = lv(cx, rows, r"\d{8}-FRQC-\d+-HQC-\d+$", 6, "Stab comparison HQC")
+    if cL:
+        cx.setv(ws, "H12", cL[0]["conc"], "comparison LQC nominal from export")
+    if cH:
+        cx.setv(ws, "L12", cH[0]["conc"], "comparison HQC nominal from export")
+    for j in range(6):
+        if j < len(cL):
+            cx.setv(ws, f"H{14 + j}", cL[j]["calc"], "comparison LQC")
+        if j < len(cH):
+            cx.setv(ws, f"L{14 + j}", cH[j]["calc"], "comparison HQC")
+    for r0, (label, tag) in STAB_SECTIONS.items():
+        found = False
+        for col, l in (("J", "LQC"), ("N", "HQC")):
+            q = level(rows, r"K[23]EDTA-%s-%s-\d+$" % (tag, l))
+            found = found or bool(q)
+            for j, x in enumerate(q[:6]):
+                cx.setv(ws, f"{col}{r0 + j}", x["calc"], f"stability {tag}")
+        if not found:
+            cx.warn.append(f"Stabilities: no {label} samples in the export (rows {r0}-{r0 + 5} left empty)")
+
+
+def fill_solution(cx, rows, tag, sheet):
+    ws = cx.wb[sheet]
+    sub = [x for x in rows if f"-{tag}-" in x["name"]]
+    if not sub:
+        cx.warn.append(f"{sheet}: no '{tag}' samples found")
+        return
+    cx.setv(ws, "D2", d_only(sub), "date of analysis from export")
+    if cx.opts.get("instrument"):
+        cx.setv(ws, "G2", cx.opts["instrument"], "instrument ID entered by user")
+    nom = {x["name"][-5:]: None for x in sub}
+    for s_, (cf, cs) in (("A", ("D", "E")), ("H", ("F", "G"))):
+        fr = [x for x in sub if re.search(r"-FR-IS\+FR-STD-%s-ANA$" % s_, x["name"])]
+        ca = [x for x in sub if re.search(r"-CS-STD-%s-ANA\+FR-IS$" % s_, x["name"])]
+        ci = [x for x in sub if re.search(r"-CS-IS\+FR-STD-%s-ANA$" % s_, x["name"])]
+        for j in range(min(6, len(fr), len(ca), len(ci))):
+            cx.setv(ws, f"{cf}{8 + j}", int(fr[j]["area"]), "fresh analyte area")
+            cx.setv(ws, f"{cs}{8 + j}", int(ca[j]["area"]), "stability analyte area")
+            cx.setv(ws, f"{cf}{28 + j}", int(fr[j]["isarea"]), "fresh IS area")
+            cx.setv(ws, f"{cs}{28 + j}", int(ci[j]["isarea"]), "stability IS area")
+    a, h = cx.opts.get("sol_low"), cx.opts.get("sol_high")
+    for addr, v in (("D6", a), ("E6", a), ("F6", h), ("G6", h)):
+        if v is not None:
+            cx.setv(ws, addr, v, "analyte solution concentration (STD A / STD H nominal)")
+    iL, iH = cx.opts.get("is_low"), cx.opts.get("is_high")
+    for addr, v in (("D26", iL), ("E26", iL), ("F26", iH), ("G26", iH)):
+        if v is not None:
+            cx.setv(ws, addr, v, "IS solution concentration entered by user")
+
+
+def fill_stss_stws(cx, info, rows):
+    fill_solution(cx, rows, "STSS", "STSS")
+    fill_solution(cx, rows, "STWS", "STWS")
+
+
+def fill_ltss(cx, info, rows):
+    fill_solution(cx, rows, "LTSS", "LTSS")
+
+
+FILLERS = {"SEL": fill_sel, "ME": fill_me, "REC": fill_rec, "PA01": lambda c, i, r: fill_pa(c, "PA01", i, r),
+           "PA02": lambda c, i, r: fill_pa(c, "PA02", i, r), "PA03": lambda c, i, r: fill_pa(c, "PA03", i, r),
+           "PA04": lambda c, i, r: fill_pa(c, "PA04", i, r), "RIR": fill_rir, "ASCOT": fill_ascot,
+           "BSS": fill_bss, "CONMED": fill_conmed, "WBS": fill_wbs, "STAB": fill_stab,
+           "STSS_STWS": fill_stss_stws, "LTSS": fill_ltss}
+ORDER = ["PA01", "PA02", "PA03", "PA04", "SEL", "ME", "REC", "RIR", "ASCOT", "BSS", "CONMED", "WBS",
+         "STAB", "STSS_STWS", "LTSS"]                    # PA-03 before RIR (initial values)
+
+
+# =====================================================================================
+# 5. Acceptance checks computed straight from the exports (typical ICH M10 limits)
+# =====================================================================================
+def acceptance(key, rows):
+    out = []
+    if key == "ASCOT":
+        return out
+    s = std(rows)
+    if s:
+        bad = [r for r in s if r["acc"] is None or abs(r["acc"] - 100) > (20 if r is s[0] else 15)]
+        out.append(("Calibration standards within +/-15% (+/-20% at LLOQ)", f"{len(s) - len(bad)}/{len(s)} pass", not bad))
+    qcs = [r for r in rows if r["type"] == "Quality Control" and r["acc"] is not None
+           and re.search(r"(LLOQC|LQC|MMQC|MQC|HQC)-\d+$", r["name"])
+           and not re.search(r"BMX|EXT|DI-|STABILITY|BTS|FT\d|LTS|WES|IIS|LLOQ-", r["name"])]
+    if qcs:
+        ok = [abs(r["acc"] - 100) <= (20 if "LLOQC" in r["name"] else 15) for r in qcs]
+        lev = {}
+        for r, o in zip(qcs, ok):
+            l = re.search(r"(LLOQC|LQC|MMQC|MQC|HQC)", r["name"]).group(1)
+            lev.setdefault(l, []).append(o)
+        good = sum(ok) / len(ok) >= 2 / 3 - 1e-9 and all(sum(v) / len(v) >= 0.5 for v in lev.values())
+        out.append(("QCs: >=67% (e.g. 4 of 6) overall and >=50% per level within +/-15%", f"{sum(ok)}/{len(ok)} pass", good))
+    return out
+
+
+# =====================================================================================
+# 6. Template trimming (for the old workbook with ~1,000,000 empty rows per sheet)
+# =====================================================================================
+ROW_RX = re.compile(r"<row\b[^>]*?(?:/>|>.*?</row>)", re.S)
+
+
+def _iter_rows(zf, name, chunk=4 * 1024 * 1024):
+    """Stream a worksheet: yield ('head'|'row'|'tail', text)."""
+    dec = codecs.getincrementaldecoder("utf-8")()
+    buf, started = "", False
+    with zf.open(name) as f:
+        while True:
+            data = f.read(chunk)
+            buf += dec.decode(data, final=not data)
+            if not started:
+                i = buf.find("<sheetData>")
+                if i == -1:
+                    if not data:
+                        yield "head", buf
+                        return
+                    continue
+                yield "head", buf[: i + len("<sheetData>")]
+                buf, started = buf[i + len("<sheetData>"):], True
+            pos = 0
+            for m in ROW_RX.finditer(buf):
+                yield "row", m.group(0)
+                pos = m.end()
+            buf = buf[pos:]
+            if not data:
+                yield "tail", buf
+                return
+
+
+def trim_template(raw, limit=3 * 1024 * 1024):
+    """Remove empty rows after the last used row from oversized sheets. Returns bytes."""
+    zin = zipfile.ZipFile(io.BytesIO(raw))
+    big = [i.filename for i in zin.infolist() if i.filename.startswith("xl/worksheets/sheet") and i.file_size > limit]
+    if not big:
+        return raw
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for it in zin.infolist():
+            if it.filename not in big:
+                zout.writestr(it, zin.read(it.filename))
+                continue
+            last = 0
+            for kind, t in _iter_rows(zin, it.filename):           # pass 1: last used row
+                if kind == "row" and ("<v>" in t or "<f" in t or "<is>" in t):
+                    last = int(re.search(r'r="(\d+)"', t).group(1))
+            parts = []
+            for kind, t in _iter_rows(zin, it.filename):           # pass 2: write kept rows
+                if kind == "row":
+                    if int(re.search(r'r="(\d+)"', t).group(1)) <= last + 2:
+                        parts.append(t)
+                elif kind == "head":
+                    parts.append(re.sub(r'<dimension ref="[^"]*"/>', f'<dimension ref="A1:R{last + 2}"/>', t))
+                else:
+                    parts.append(t)
+            zout.writestr(it, "".join(parts).encode("utf-8"))
+    return out.getvalue()
+
+
+# =====================================================================================
+# 7. Main engine
+# =====================================================================================
+def build_workbook(template_bytes, files, assignments, opts=None):
+    """
+    files:       {filename: text}
+    assignments: {filename: experiment key}
+    returns (xlsm bytes, report dict)
+    """
+    opts = dict(opts or {})
+    template_bytes = trim_template(template_bytes)
+    wb = load_workbook(io.BytesIO(template_bytes), keep_vba=True)
+    cx = Ctx(wb, opts)
+    repair_template(cx)
+
+    parsed, by_key, skipped = {}, {}, []
+    for fn, text in files.items():
+        key = assignments.get(fn, "UNKNOWN")
+        if key in ("IGNORE", "UNKNOWN"):
+            skipped.append((fn, key))
             continue
-        pref = "P" if is_post else "E"
-        if "LQC" in sn:
-            buckets[pref + "L"].append(row)
-        elif "MQC" in sn and "MMQC" not in sn:
-            buckets[pref + "M"].append(row)
-        elif "HQC" in sn:
-            buckets[pref + "H"].append(row)
+        parsed[fn] = parse_export(text)
+        if key in by_key:
+            cx.warn.append(f"two files assigned to '{key}': using {fn} (replaces {by_key[key]})")
+        by_key[key] = fn
 
-    col_map = {"PL": 2, "EL": 3, "PM": 4, "EM": 5, "PH": 6, "EH": 7}
-    is_row_base = {"L": 74, "M": 80, "H": 86}
-    for key, rows in buckets.items():
-        c = col_map[key]
-        is_c = 2 if key[0] == "P" else 3
-        r_is = is_row_base[key[1]]
-        for idx, row in enumerate(rows[:6]):
-            safe_write(ws, 50 + idx, c, row["area"])
-            safe_write(ws, r_is + idx, is_c, row["is_area"])
+    checks = []
+    first = next(iter(parsed.values()), None)
+    for key in ORDER:
+        if key not in by_key:
+            continue
+        fn = by_key[key]
+        info, rows = parsed[fn]
+        FILLERS[key](cx, info, rows)
+        cx.used.append((key, fn))
+        for name, res, ok in (acceptance(key, rows) if key != "ASCOT" else []):
+            checks.append((EXPERIMENTS[key], name, res, ok))
 
-    for c in range(2, 8):
-        calc_area_stats(ws, c, 50, 55, 56, 57, 58, 59)
+    # Summary header cells from the exports
+    if first:
+        info0, rows0 = first
+        s = wb["Summary"]
+        if opts.get("matrix"):
+            cx.setv(s, "D3", opts["matrix"], "matrix entered by user")
+        names = " ".join(r["name"] for _, (_, rr) in parsed.items() for r in rr[:30])
+        m = re.search(r"K[23]EDTA|NAHEP|LIHEP|NAF", names.upper())
+        if m:
+            cx.setv(s, "D4", m.group(0), "anticoagulant from sample names")
+        if info0["analyte"]:
+            cx.setv(s, "D5", info0["analyte"].title(), "analyte from export")
+        if info0["is"]:
+            cx.setv(s, "D6", info0["is"].title(), "internal standard from export")
 
-    recs = []
-    for p_col, e_col, out_col, g_row in [(2, 3, 2, 63), (4, 5, 4, 64), (6, 7, 6, 65)]:
-        pm, em = ws.cell(56, p_col).value or 0, ws.cell(56, e_col).value or 0
-        if pm > 0:
-            rec = round(em / pm * 100, 2)
-            safe_write(ws, 60, out_col, rec)
-            safe_write(ws, g_row, 2, rec)
-            recs.append(rec)
-
-    if len(recs) == 3:
-        gm, gsd = round(mean(recs), 2), round(stdev(recs), 3)
-        safe_write(ws, 66, 2, gm)
-        safe_write(ws, 67, 2, gsd)
-        safe_write(ws, 68, 2, round(gsd / gm * 100, 2))
-
-    calc_area_stats(ws, 2, 74, 91, 92, 93, 94, 95)
-    calc_area_stats(ws, 3, 74, 91, 92, 93, 94, 95)
-    if (ws.cell(92, 2).value or 0) > 0:
-        safe_write(ws, 96, 2, round((ws.cell(92, 3).value or 0) / ws.cell(92, 2).value * 100, 2))
-
-    return f"Recovery updated | Global Analyte Recovery: {ws.cell(66, 2).value}% | IS Recovery: {ws.cell(96, 2).value}%"
+    wb.calculation.fullCalcOnLoad = True
+    buf = io.BytesIO()
+    wb.save(buf)
+    missing = [EXPERIMENTS[k] for k in ORDER if k not in by_key]
+    return buf.getvalue(), dict(log=cx.log, warnings=cx.warn, used=cx.used, skipped=skipped,
+                                missing=missing, checks=checks)
 
 
-def import_stabilities(wb, d: dict, table_idx: int, stab_tag: str) -> str:
-    ws = wb["Stabilities"]
-    start_rows = [27, 55, 83, 111, 139, 166, 193, 220, 247]
-    r_base = start_rows[table_idx]
-    kw = stab_tag.strip().upper()
-
-    safe_clear(ws, [
-        f"E{r_base+1}:I{r_base+1}", f"B{r_base+3}:I{r_base+7}",
-        f"K{r_base+2}:K{r_base+7}", f"B{r_base+11}:I{r_base+13}", f"B{r_base+15}:I{r_base+26}"
-    ])
-
-    if d["acq_date"]:
-        safe_write(ws, r_base + 1, 5, d["acq_date"])
-    safe_write(ws, r_base + 1, 8, d["cc_id"])
-    safe_write(ws, r_base + 2, 11, d["intercept"])
-    safe_write(ws, r_base + 4, 11, d["slope"])
-    safe_write(ws, r_base + 6, 11, d["r_val"])
-
-    for row in d["rows"]:
-        if row["type"] == "STANDARD":
-            cc_col = get_std_col(row["upper"], False, d["has_std_i"])
-            if cc_col > 0:
-                tol = 0.20 if cc_col == 2 else 0.15
-                safe_write(ws, r_base + 3, cc_col, row["nom"])
-                safe_write(ws, r_base + 4, cc_col, round(row["nom"] * (1 - tol), 3))
-                safe_write(ws, r_base + 5, cc_col, round(row["nom"] * (1 + tol), 3))
-                safe_write(ws, r_base + 6, cc_col, row["calc"])
-                safe_write(ws, r_base + 7, cc_col, row["acc"])
-
-    fresh_l, stab_l, fresh_h, stab_h = [], [], [], []
-    nom_fl = nom_sl = nom_fh = nom_sh = 0.0
-
-    for row in d["rows"]:
-        sn = row["upper"]
-        is_fresh = any(t in sn for t in ("FRQC", "FRESH", "COMP"))
-        is_stab = kw in sn
-        if "LQC" in sn and "LLOQC" not in sn:
-            if is_stab and len(stab_l) < 6:
-                stab_l.append((extract_trailing_num(sn, len(stab_l) + 1), row["calc"]))
-                if row["nom"] > 0: nom_sl = row["nom"]
-            elif is_fresh and len(fresh_l) < 6:
-                fresh_l.append((len(fresh_l) + 1, row["calc"]))
-                if row["nom"] > 0: nom_fl = row["nom"]
-        elif "HQC" in sn:
-            if is_stab and len(stab_h) < 6:
-                stab_h.append((extract_trailing_num(sn, len(stab_h) + 1), row["calc"]))
-                if row["nom"] > 0: nom_sh = row["nom"]
-            elif is_fresh and len(fresh_h) < 6:
-                fresh_h.append((len(fresh_h) + 1, row["calc"]))
-                if row["nom"] > 0: nom_fh = row["nom"]
-
-    nom_sl = nom_sl or nom_fl
-    nom_sh = nom_sh or nom_fh
-    for col, nv in [(2, nom_fl), (4, nom_sl), (6, nom_fh), (8, nom_sh)]:
-        if nv > 0:
-            safe_write(ws, r_base + 11, col, nv)
-            safe_write(ws, r_base + 12, col, round(nv * 0.85, 3))
-            safe_write(ws, r_base + 13, col, round(nv * 1.15, 3))
-
-    for col_id, col_v, items, nv in [(2, 3, fresh_l, nom_fl), (4, 5, stab_l, nom_sl), (6, 7, fresh_h, nom_fh), (8, 9, stab_h, nom_sh)]:
-        for idx, (qnum, val) in enumerate(items):
-            safe_write(ws, r_base + 15 + idx, col_id, qnum)
-            safe_write(ws, r_base + 15 + idx, col_v, val)
-        calc_col_stats(ws, col_v, r_base + 15, r_base + 20, nv, r_base + 21, r_base + 22, r_base + 23, r_base + 24, r_base + 25)
-
-    for f_col, s_col, out_col in [(3, 5, 3), (7, 9, 7)]:
-        fm, sm = ws.cell(r_base + 21, f_col).value or 0, ws.cell(r_base + 21, s_col).value or 0
-        if fm > 0:
-            safe_write(ws, r_base + 26, out_col, round(sm / fm * 100, 2))
-
-    return f"Stabilities Table {17 + table_idx} updated | LQC %Stab: {ws.cell(r_base+26, 3).value}% | HQC %Stab: {ws.cell(r_base+26, 7).value}%"
+def change_log_csv(log):
+    b = io.StringIO()
+    w = csv.writer(b)
+    w.writerow(["Sheet", "Cell", "Old value", "New value", "Reason"])
+    for s, a, o, n, why in log:
+        w.writerow([s, a, "" if o is None else o, "" if n is None else n, why])
+    return b.getvalue().encode("utf-8-sig")
 
 
-# ==============================================================================
-# 6. STREAMLIT UI
-# ==============================================================================
-st.set_page_config(page_title="MV Template Importer", layout="centered")
-st.title("Bioanalytical MV Template Importer")
-st.caption("Import AB SCIEX Analyst exports (.XLS / .TXT) directly into MV-full.xlsm without Excel macros.")
+def read_text(raw):
+    return raw.decode("utf-8", errors="replace")
 
-tpl_file = st.file_uploader("1. Upload MV Template (.xlsm or .xlsx)", type=["xlsm", "xlsx"])
-sheet_choice = st.selectbox(
-    "2. Target Worksheet",
-    ["Conmed", "Selectivity-Specificity", "ME", "Recovery", "Stabilities"]
-)
 
-stab_idx, stab_tag = 0, "BT"
-if sheet_choice == "Stabilities":
-    stab_options = [
-        "Table 17: Bench Top (BT)", "Table 18: Freeze-Thaw -70°C (FT-70)", "Table 19: Freeze-Thaw -20°C (FT-20)",
-        "Table 20: Long Term -70°C (LT-70)", "Table 21: Long Term -20°C (LT-20)",
-        "Table 22: Wet Extract RT (WE-RT)", "Table 23: Wet Extract 2–8°C (WE-REF)",
-        "Table 24: Dry Extract 2–8°C (DE)", "Table 25: In-Injector (II)"
-    ]
-    stab_sel = st.selectbox("Select Stability Table", stab_options)
-    stab_idx = stab_options.index(stab_sel)
-    stab_tag = st.text_input("Stability Sample Tag in Export", value=["BT", "FT-70", "FT-20", "LT-70", "LT-20", "WERT", "WEREF", "DE", "II"][stab_idx])
+# =====================================================================================
+# 8. Streamlit interface
+# =====================================================================================
+def run_ui():
+    import streamlit as st
 
-exp_file = st.file_uploader(f"3. Upload Analyst Export for {sheet_choice}", type=["xls", "txt", "tsv"])
+    st.set_page_config(page_title="Methodvalidation", page_icon="\U0001F9EA", layout="wide")
+    st.title("Methodvalidation")
+    st.caption("Upload the Analyst export files of the validation \u2192 download the completed workbook (.xlsm).")
 
-if st.button("Populate Template", type="primary", disabled=not (tpl_file and exp_file)):
-    with st.spinner("Cleaning template & importing Analyst data..."):
-        parsed = parse_analyst_export(exp_file.read())
-        cleaned_buf = clean_bloated_workbook(tpl_file.read())
-        wb = openpyxl.load_workbook(cleaned_buf)
+    # --- template
+    tpl_up = st.file_uploader("Workbook template (.xlsm) \u2013 optional, the bundled one is used if empty",
+                              type=["xlsm"], key="tpl")
+    if tpl_up:
+        tpl_bytes, tpl_name = tpl_up.getvalue(), tpl_up.name
+    elif TEMPLATE_DEFAULT.exists():
+        tpl_bytes, tpl_name = TEMPLATE_DEFAULT.read_bytes(), TEMPLATE_DEFAULT.name
+    else:
+        st.error("No template found. Put Methodvalidation_template.xlsm next to this file or upload one above.")
+        st.stop()
+    st.caption(f"Template in use: **{tpl_name}**")
 
-        if sheet_choice == "Conmed":
-            summary = import_conmed(wb, parsed)
-        elif sheet_choice == "Selectivity-Specificity":
-            summary = import_selectivity(wb, parsed)
-        elif sheet_choice == "ME":
-            summary = import_me(wb, parsed)
-        elif sheet_choice == "Recovery":
-            summary = import_recovery(wb, parsed)
-        else:
-            summary = import_stabilities(wb, parsed, stab_idx, stab_tag)
+    # --- exports
+    ups = st.file_uploader("Export files (select all of them at once)", type=["xls", "txt", "csv", "tsv"],
+                           accept_multiple_files=True, key="exports")
+    if not ups:
+        st.info("Add the export files to begin.")
+        st.stop()
 
-        out = io.BytesIO()
-        wb.save(out)
-        out.seek(0)
+    files, assign = {}, {}
+    st.subheader("1. Files detected")
+    keys = list(EXPERIMENTS)
+    cols = st.columns(2)
+    for i, up in enumerate(ups):
+        files[up.name] = read_text(up.getvalue())
+        guess = detect(up.name)
+        idx = keys.index(guess) if guess in keys else keys.index("IGNORE")
+        with cols[i % 2]:
+            label = f"{up.name}" + ("" if guess in keys else "  \u26a0 not recognised")
+            assign[up.name] = st.selectbox(label, keys, index=idx, format_func=lambda k: EXPERIMENTS[k],
+                                           key=f"as_{up.name}")
 
-    st.success(summary)
-    out_name = f"MV-updated-{sheet_choice.lower()}.xlsx"
-    st.download_button(
-        label=f"Download {out_name}",
-        data=out,
-        file_name=out_name,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+    # --- options
+    st.subheader("2. Details not present in the exports (optional)")
+    c1, c2, c3 = st.columns(3)
+    opts = {
+        "matrix": c1.text_input("Biological matrix", "Human plasma"),
+        "instrument": c2.text_input("Instrument ID (applied to every sheet; blank = leave as is)"),
+    }
+    first_std = None
+    for fn, text in files.items():
+        try:
+            _, rows = parse_export(text)
+            s_ = std(rows)
+            if s_:
+                first_std = (s_[0]["conc"], s_[-1]["conc"])
+                break
+        except Exception:
+            pass
+    opts["sol_low"] = c3.number_input("Stock/working solution conc. \u2013 low (STD A)",
+                                      value=float(first_std[0]) if first_std else 0.0)
+    opts["sol_high"] = c3.number_input("Stock/working solution conc. \u2013 high (STD H)",
+                                       value=float(first_std[1]) if first_std else 0.0)
+    with st.expander("Internal-standard solution concentrations (leave 0 to keep empty)"):
+        d1, d2 = st.columns(2)
+        il, ih = d1.number_input("IS conc. \u2013 low", value=0.0), d2.number_input("IS conc. \u2013 high", value=0.0)
+        opts["is_low"], opts["is_high"] = (il or None), (ih or None)
+    for k in ("sol_low", "sol_high"):
+        opts[k] = opts[k] or None
+
+    # --- run
+    if st.button("3. Generate workbook", type="primary"):
+        try:
+            with st.spinner("Filling the workbook \u2026"):
+                data, rep = build_workbook(tpl_bytes, files, assign, opts)
+            st.session_state["result"] = (data, rep)
+        except Exception as e:
+            st.error(f"Could not build the workbook: {e}")
+            st.stop()
+
+    if "result" in st.session_state:
+        data, rep = st.session_state["result"]
+        st.success(f"Done \u2013 {len(rep['used'])} experiments filled, {len(rep['log'])} cells written.")
+        a, b = st.columns(2)
+        a.download_button("\u2B07 Download workbook (.xlsm)", data, file_name="Methodvalidation_result.xlsm",
+                          mime=XLSM_MIME, type="primary")
+        b.download_button("Change log (.csv)", change_log_csv(rep["log"]),
+                          file_name="Methodvalidation_change_log.csv", mime="text/csv")
+        if rep["checks"]:
+            st.subheader("Batch acceptance computed from the exports")
+            st.table([{"Experiment": e, "Check": n, "Result": r, "Status": "PASS" if ok else "FAIL"}
+                      for e, n, r, ok in rep["checks"]])
+            st.caption("Typical ICH M10 limits \u2013 confirm against your SOP. The workbook's Summary sheet "
+                       "recalculates when opened in Excel.")
+        if rep["missing"]:
+            st.warning("Not provided (those sheets keep the template's content): " + "; ".join(rep["missing"]))
+        if rep["skipped"]:
+            st.info("Ignored files: " + ", ".join(f"{f}" for f, _ in rep["skipped"]))
+        for w in rep["warnings"]:
+            st.warning(w)
+
+
+# =====================================================================================
+# 9. Terminal interface
+# =====================================================================================
+def cli():
+    ap = argparse.ArgumentParser(description="Fill the validation workbook from Analyst exports.")
+    ap.add_argument("exports", nargs="*", help="export files or a folder containing them")
+    ap.add_argument("-t", "--template", default=str(TEMPLATE_DEFAULT))
+    ap.add_argument("-o", "--out", default="Methodvalidation_result.xlsm")
+    ap.add_argument("--matrix", default="Human plasma")
+    ap.add_argument("--instrument", default="")
+    a = ap.parse_args()
+
+    paths = a.exports
+    if not paths:
+        p = input("Folder (or file paths separated by ';') containing the export files: ").strip().strip('"')
+        paths = [x.strip().strip('"') for x in p.split(";")]
+    found = []
+    for p in paths:
+        pp = Path(p)
+        found += sorted(x for x in pp.iterdir() if x.suffix.lower() in (".xls", ".txt")) if pp.is_dir() else [pp]
+    if not found:
+        sys.exit("No export files found.")
+    files = {f.name: read_text(f.read_bytes()) for f in found}
+    assign = {n: detect(n) for n in files}
+    print("\nDetected:")
+    for n, k in assign.items():
+        print(f"  {n:55s} -> {EXPERIMENTS.get(k, '??? not recognised (skipped)')}")
+    if input("\nContinue? [Y/n] ").strip().lower() in ("n", "no"):
+        return
+    data, rep = build_workbook(Path(a.template).read_bytes(), files, assign,
+                               {"matrix": a.matrix, "instrument": a.instrument})
+    Path(a.out).write_bytes(data)
+    Path(a.out).with_suffix(".csv").write_bytes(change_log_csv(rep["log"]))
+    print(f"\nSaved {a.out} ({len(rep['log'])} cells written)")
+    for e, n, r, ok in rep["checks"]:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {e}: {n} - {r}")
+    for w in rep["warnings"]:
+        print("  warning:", w)
+    if rep["missing"]:
+        print("  not provided:", "; ".join(rep["missing"]))
+
+
+def _in_streamlit():
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:
+        return "streamlit" in Path(sys.argv[0]).name.lower()
+
+
+if _in_streamlit():
+    run_ui()
+elif __name__ == "__main__":
+    cli()
